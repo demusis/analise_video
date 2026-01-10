@@ -94,6 +94,7 @@ class DraggableVideoLabel(QLabel):
     annotation_drawing = Signal(int, int, int, int)  # x, y, w, h (em coordenadas do frame)
     annotation_finished = Signal(int, int, int, int)  # x, y, w, h (em coordenadas do frame)
     annotation_double_clicked = Signal(int, int)  # x, y (em coordenadas do frame)
+    mouse_moved = Signal(int, int) # Novo sinal para coordenadas x, y
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -207,6 +208,10 @@ class DraggableVideoLabel(QLabel):
             self._drag_start = pos
             event.accept()
             return
+            
+        # Emite coordenadas sempre que move
+        fx, fy = self._pos_to_frame_coords(pos)
+        self.mouse_moved.emit(fx, fy)
         
         super().mouseMoveEvent(event)
     
@@ -1613,6 +1618,13 @@ class MainWindow(QMainWindow):
         self.markers_label.setStyleSheet(f"color: {COLORS['accent']}; font-weight: bold; margin-right: 15px;")
         self.status_bar.addPermanentWidget(self.markers_label)
 
+        # Label para coordenadas do cursor
+        self.coord_label = QLabel("X: 0 Y: 0")
+        self.coord_label.setMinimumWidth(100)
+        self.coord_label.setStyleSheet(f"color: {COLORS['text_primary']}; margin-right: 10px;")
+        self.coord_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.status_bar.addPermanentWidget(self.coord_label)
+
         self.frame_label = QLabel("Nenhum vídeo carregado")
         self.status_bar.addPermanentWidget(self.frame_label)
     
@@ -1882,6 +1894,7 @@ class MainWindow(QMainWindow):
         # Sinais de anotação do viewport
         self.viewport.annotation_finished.connect(self._on_annotation_finished)
         self.viewport.annotation_double_clicked.connect(self._on_annotation_double_clicked)
+        self.viewport.mouse_moved.connect(self._on_mouse_moved)
     
     def _check_ffmpeg(self):
         """Verifica se o FFmpeg está disponível e mostra aviso se não estiver."""
@@ -2286,7 +2299,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.error(f"Erro ao salvar frame em {final_path}: {e}")
             self.status_bar.showMessage(f"Erro ao salvar frame: {e}", 5000)
-    
+        
     # ========================================================================
     # Diálogos
     # ========================================================================
@@ -2833,6 +2846,7 @@ class MainWindow(QMainWindow):
             rect=(x, y, w, h)
         )
         
+        self._active_annotation_dialog = dialog
         if dialog.exec() == QDialog.Accepted:
             annotation = dialog.get_annotation()
             self.annotation_manager.add(annotation)
@@ -2842,6 +2856,28 @@ class MainWindow(QMainWindow):
                 f"Anotação criada: '{annotation.label}' [frames {annotation.frame_start}-{annotation.frame_end}]",
                 3000
             )
+        self._active_annotation_dialog = None
+
+    def _on_mouse_moved(self, x: int, y: int):
+        """Atualiza a barra de status com as coordenadas do mouse."""
+        if hasattr(self, 'coord_label'):
+            # Garante que não mostre valores negativos se fora da área
+            # A classe DraggableVideoLabel já faz max(0, x), mas apenas na conversão
+            # Se a conversão retornar valores válidos dentro do frame, ok.
+            # O método _pos_to_frame_coords pode retornar < 0 ou > width se clicar fora da mascara mas dentro do widget?
+            # Vamos limitar aqui para garantir
+            
+            # Precisa saber largura/altura do vídeo?
+            # O estado tem
+            w, h = 0, 0
+            if self.video_engine.is_open():
+               w = self.state.width
+               h = self.state.height
+            
+            x = max(0, min(x, w - 1))
+            y = max(0, min(y, h - 1))
+            
+            self.coord_label.setText(f"X: {x} Y: {y}")
     
     def _on_annotation_double_clicked(self, x: int, y: int):
         """Duplo clique no viewport - abre gerenciador se houver anotação no ponto."""
