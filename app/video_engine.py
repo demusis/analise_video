@@ -11,6 +11,7 @@ Funcionalidades:
 import av
 import numpy as np
 import logging
+import time
 from typing import Optional, Tuple, Dict
 from dataclasses import dataclass
 from fractions import Fraction
@@ -84,6 +85,12 @@ class VideoEngine(QObject):
         
         self.playing: bool = False
         self.playback_speed: float = 1.0  # Multiplicador de velocidade (negativo = reverso)
+        
+        # Controle de Loop e Recorte
+        self.loop_enabled: bool = False
+        self.marker_in: Optional[int] = None
+        self.marker_out: Optional[int] = None
+        
         self.play_timer = QTimer(self)
         self.play_timer.timeout.connect(self._play_tick)
     
@@ -155,6 +162,11 @@ class VideoEngine(QObject):
         self.frame_cache.clear()
         self.current_index = 0
         self.total_frames = 0
+        
+        # Reseta loop
+        self.loop_enabled = False
+        self.marker_in = None
+        self.marker_out = None
     
     def is_open(self) -> bool:
         """Verifica se um vídeo está atualmente aberto."""
@@ -174,6 +186,11 @@ class VideoEngine(QObject):
             return None
         
         target_index = max(0, min(target_index, self.total_frames - 1))
+        
+        # Se estiver reproduzindo, reseta o tempo de base para o novo frame
+        if self.playing:
+            self._playback_start_time = None
+            self._playback_start_frame = target_index
         
         # Verifica se está no cache
         if target_index in self.frame_cache:
@@ -308,9 +325,34 @@ class VideoEngine(QObject):
         """Chamado pelo timer durante reprodução - usa sincronização baseada em tempo para velocidade precisa."""
         import time
         
-        # Verifica limites com base na direção
+        # Define limites considerando marcadores de loop
+        start_limit = self.marker_in if self.marker_in is not None else 0
+        end_limit = self.marker_out if self.marker_out is not None else (self.total_frames - 1)
+        
+        # Verificação de loop ANTES de qualquer outra coisa - se o loop está ativo
+        # e o current_index já passou do end_limit, reinicia imediatamente
+        if self.loop_enabled and self.marker_out is not None:
+            if self.playback_speed > 0 and self.current_index >= end_limit:
+                self.seek_to_frame(start_limit)
+                self._playback_start_time = time.perf_counter()
+                self._playback_start_frame = start_limit
+                return
+            elif self.playback_speed < 0 and self.current_index <= start_limit:
+                self.seek_to_frame(end_limit)
+                self._playback_start_time = time.perf_counter()
+                self._playback_start_frame = end_limit
+                return
+        
+        # Verifica limites absolutos do vídeo - só para se NÃO estiver em modo loop
         if self.playback_speed > 0 and self.current_index >= self.total_frames - 1:
-            # Garante que estamos no último frame
+            # Chegou no fim absoluto do vídeo
+            if self.loop_enabled:
+                # Loop está ativo - reinicia no início do loop
+                self.seek_to_frame(start_limit)
+                self._playback_start_time = time.perf_counter()
+                self._playback_start_frame = start_limit
+                return
+            # Garante que estamos no último frame e para
             self.current_index = self.total_frames - 1
             if self.current_index in self.frame_cache:
                 self.frame_ready.emit(self.frame_cache[self.current_index])
@@ -318,7 +360,14 @@ class VideoEngine(QObject):
             self.playback_finished.emit()
             return
         elif self.playback_speed < 0 and self.current_index <= 0:
-            # Garante que estamos no primeiro frame
+            # Chegou no início absoluto do vídeo
+            if self.loop_enabled:
+                # Loop está ativo - reinicia no fim do loop
+                self.seek_to_frame(end_limit)
+                self._playback_start_time = time.perf_counter()
+                self._playback_start_frame = end_limit
+                return
+            # Garante que estamos no primeiro frame e para
             self.current_index = 0
             if self.current_index in self.frame_cache:
                 self.frame_ready.emit(self.frame_cache[self.current_index])
@@ -344,34 +393,49 @@ class VideoEngine(QObject):
         
         if self.playback_speed > 0:
             expected_frame = self._playback_start_frame + frame_delta
-            expected_frame = min(expected_frame, self.total_frames - 1)
             
-            # Se chegou ao fim, navega ao último frame e para
-            if expected_frame >= self.total_frames - 1:
-                self.seek_to_frame(self.total_frames - 1)
-                self.current_index = self.total_frames - 1
-                self.stop()
-                self.playback_finished.emit()
-                return
-            
-            # Só avança se estamos atrasados
-            if self.current_index < expected_frame:
-                self.seek_to_frame(expected_frame)
+            # Lógica de Loop/Fim - verifica se passou do end_limit
+            if expected_frame >= end_limit:
+                if self.loop_enabled:
+                    # Reinicia no início do loop
+                    self.seek_to_frame(start_limit)
+                    # Reset o tempo base para o novo ciclo
+                    self._playback_start_time = time.perf_counter()
+                    self._playback_start_frame = start_limit
+                    return
+                else:
+                    # Comportamento padrão: para no fim
+                    expected_frame = min(expected_frame, self.total_frames - 1)
+                    if expected_frame >= self.total_frames - 1:
+                        self.seek_to_frame(self.total_frames - 1)
+                        self.stop()
+                        self.playback_finished.emit()
+                        return
         else:
             expected_frame = self._playback_start_frame - frame_delta
-            expected_frame = max(expected_frame, 0)
             
-            # Se chegou ao início, navega ao primeiro frame e para
-            if expected_frame <= 0:
-                self.seek_to_frame(0)
-                self.current_index = 0
-                self.stop()
-                self.playback_finished.emit()
-                return
-            
-            # Só retrocede se estamos atrasados
-            if self.current_index > expected_frame:
-                self.seek_to_frame(expected_frame)
+            # Lógica de Loop/Início (Reverso)
+            if expected_frame <= start_limit:
+                if self.loop_enabled:
+                    self.seek_to_frame(end_limit)
+                    self._playback_start_time = time.perf_counter()
+                    self._playback_start_frame = end_limit
+                    return
+                else:
+                    expected_frame = max(0, expected_frame)
+                    if expected_frame <= 0:
+                        self.seek_to_frame(0)
+                        self.stop()
+                        self.playback_finished.emit()
+                        return
+        
+        # Limita o expected_frame aos limites do loop quando ativo
+        if self.loop_enabled:
+            expected_frame = max(start_limit, min(expected_frame, end_limit))
+        
+        # Só faz seek se o frame mudou significativamente
+        if expected_frame != self.current_index:
+            self.seek_to_frame(expected_frame)
     
     def _fill_cache_from(self, start_index: int):
         """
@@ -509,30 +573,58 @@ class VideoEngine(QObject):
             if idx < keep_start and len(self.frame_cache) > self.CACHE_SIZE:
                 del self.frame_cache[idx]
     
-    def decode_all_frames(self):
+    def decode_all_frames(self, start_frame: int = 0, end_frame: Optional[int] = None):
         """
-        Gerador que retorna todos os frames em ordem.
+        Gerador que retorna frames em ordem dentro de um intervalo.
         
-        Usado para exportação - reabre o vídeo e decodifica desde o início.
+        Args:
+            start_frame: Índice do frame inicial
+            end_frame: Índice do frame final (inclusive). Se None, até o fim.
         """
         if not self.is_open():
             return
         
         video_path = self.container.name
+        if end_frame is None:
+            end_frame = self.total_frames - 1
         
         try:
             export_container = av.open(video_path)
             export_stream = export_container.streams.video[0]
             time_base = export_stream.time_base
             
+            # Faz seek para o frame inicial (ou um pouco antes se não for keyframe)
+            if start_frame > 0:
+                # Seek para uma posição segura (um pouco antes do alvo)
+                target_pts = int((start_frame / self.fps) / time_base)
+                export_container.seek(target_pts, stream=export_stream)
+            
             frame_idx = 0
+            # Precisamos contar frames a partir do zero após o seek, mas saber qual o index real
+            # O PyAV não diz o index absoluto fácil após seek, então pulamos até o start_frame
+            
             for packet in export_container.demux(export_stream):
                 for av_frame in packet.decode():
+                    # O index absoluto do frame pode ser estimado ou obtido
+                    # Infelizmente, após seek, o av_frame.index reseta ou é incerto.
+                    # Vamos usar uma lógica de contagem baseada no primeiro frame encontrado
+                    
+                    # Heurística para sincronizar o index após o seek
+                    if frame_idx == 0 and start_frame > 0:
+                        # Estima o index inicial baseado no PTS
+                        if av_frame.pts is not None:
+                            frame_idx = int(round(float(av_frame.pts * time_base) * self.fps))
+                    
+                    if frame_idx < start_frame:
+                        frame_idx += 1
+                        continue
+                    
+                    if frame_idx > end_frame:
+                        export_container.close()
+                        return
+                    
                     img = av_frame.to_ndarray(format='bgr24')
                     
-                    width = img.shape[1]
-                    height = img.shape[0]
-
                     # Obtém tipo de frame
                     pt = av_frame.pict_type
                     pt_str = PICT_TYPE_MAP.get(pt, str(pt)) if isinstance(pt, int) else (str(pt) if pt else '?')

@@ -34,6 +34,8 @@ class ExportConfig:
     preset: ExportPreset = ExportPreset.MP4_H264
     include_audio: bool = True
     crf: int = 18  # Qualidade H.264 (menor = melhor)
+    start_frame: int = 0
+    end_frame: Optional[int] = None
 
 
 def get_ffmpeg_args(
@@ -69,6 +71,15 @@ def get_ffmpeg_args(
     
     # Adiciona arquivo original para áudio se necessário
     if config.include_audio:
+        # Recorta o áudio para coincidir com a seleção
+        if config.start_frame > 0:
+            start_time = config.start_frame / fps
+            args.extend(["-ss", f"{start_time:.3f}"])
+        
+        if config.end_frame is not None:
+            duration = (config.end_frame - config.start_frame + 1) / fps
+            args.extend(["-t", f"{duration:.3f}"])
+            
         args.extend(["-i", input_path])
     
     if config.preset == ExportPreset.MP4_H264:
@@ -117,7 +128,8 @@ def export_video(
     output_path: str,
     pipeline_config: PipelineConfig,
     export_config: ExportConfig,
-    progress_callback: Optional[Callable[[int, int], bool]] = None
+    progress_callback: Optional[Callable[[int, int], bool]] = None,
+    annotation_manager: Optional['AnnotationManager'] = None
 ) -> bool:
     """
     Exporta vídeo com pipeline de processamento aplicado.
@@ -128,6 +140,7 @@ def export_video(
         pipeline_config: Configuração do pipeline de processamento
         export_config: Configuração de exportação
         progress_callback: Callback opcional(frame_atual, total_frames) -> deve_continuar
+        annotation_manager: Gerenciador de anotações (opcional)
     
     Returns:
         True em sucesso, False em falha/cancelamento
@@ -176,18 +189,29 @@ def export_video(
         )
         
         total_frames = video_engine.total_frames
+        if export_config.end_frame is not None:
+            target_total = export_config.end_frame - export_config.start_frame + 1
+        else:
+            target_total = total_frames - export_config.start_frame
+            
         frame_count = 0
         
         # Processa e envia frames via pipe
         prev_raw_frame = None
         
-        for decoded_frame in video_engine.decode_all_frames():
-            # Aplica pipeline de processamento
+        # Decodifica apenas o intervalo solicitado
+        for decoded_frame in video_engine.decode_all_frames(
+            export_config.start_frame, 
+            export_config.end_frame
+        ):
+            # Aplica pipeline de processamento (inclui anotações)
             processed = process_frame(
                 decoded_frame.frame,
                 decoded_frame.timestamp_seconds,
                 pipeline_config,
-                prev_raw_frame
+                prev_raw_frame,
+                annotation_manager=annotation_manager,
+                frame_index=decoded_frame.index
             )
             
             # Atualiza frame anterior para próxima iteração
@@ -209,7 +233,7 @@ def export_video(
             
             # Callback de progresso
             if progress_callback:
-                should_continue = progress_callback(frame_count, total_frames)
+                should_continue = progress_callback(frame_count, target_total)
                 if not should_continue:
                     logger.info("Exportação cancelada pelo usuário")
                     process.terminate()

@@ -8,7 +8,7 @@ Filtros são aplicados no canal de luminância onde apropriado.
 import cv2
 import numpy as np
 import logging
-from typing import Tuple, List
+from typing import Tuple, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -217,3 +217,32 @@ def apply_lanczos_resize(
         target_size,
         interpolation=cv2.INTER_LANCZOS4
     )
+
+
+def temporal_difference(
+    frame: np.ndarray,
+    prev_frame: Optional[np.ndarray] = None,
+    gain: float = 1.0
+) -> np.ndarray:
+    """
+    Calcula a diferença absoluta entre o frame atual e o anterior.
+    
+    Args:
+        frame: Imagem BGR atual (uint8)
+        prev_frame: Imagem BGR anterior (uint8)
+        gain: Ganho multiplicativo para destacar a diferença
+        
+    Returns:
+        Imagem BGR da diferença (uint8)
+    """
+    if prev_frame is None or prev_frame.shape != frame.shape:
+        return np.zeros_like(frame)
+    
+    # Diferença absoluta
+    diff = cv2.absdiff(frame, prev_frame)
+    
+    if gain != 1.0:
+        # Aplica ganho e clipa para 0-255
+        diff = cv2.multiply(diff, np.array([gain]))
+        
+    return diff

@@ -1,10 +1,11 @@
 # Visualizador Forense de Vídeo
 
-Uma aplicação desktop profissional para análise forense de vídeo com navegação passo-a-passo, filtros de imagem forenses, sobreposição de timestamp configurável e exportação baseada em FFmpeg.
-
+[![GitHub](https://img.shields.io/badge/GitHub-Repo-black)](https://github.com/demusis/analise_video)
 ![Python](https://img.shields.io/badge/Python-3.10+-blue)
 ![PySide6](https://img.shields.io/badge/GUI-PySide6-green)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
+
+Uma aplicação desktop profissional para análise forense de vídeo com navegação passo-a-passo, filtros de imagem forenses, sobreposição de timestamp configurável e exportação baseada em FFmpeg.
 
 ## Funcionalidades
 
@@ -35,8 +36,10 @@ Uma aplicação desktop profissional para análise forense de vídeo com navega�
 - Barra de progresso com percentual e opção de cancelamento
 
 ### Captura de Frame
-- **Ctrl+Enter**: Salvar frame atual como PNG
-- Nome do arquivo inclui número do frame e timestamp
+- **Ctrl+Enter**: Salva frame atual como PNG
+- **Organização Automática**: Cria um subdiretório com o nome do vídeo
+- **Nomenclatura Padronizada**: `NomeVideo_FrameNum_HH-MM-SS.SSS.png`
+- Preserva todos os filtros e análises aplicados na imagem salva
 
 ## Instalação
 

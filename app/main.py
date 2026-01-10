@@ -70,7 +70,7 @@ def main():
         
         app = QApplication(sys.argv)
         app.setApplicationName("Visualizador Forense de Vídeo")
-        app.setOrganizationName("Forense")
+        app.setOrganizationName("POLITEC")
         
         # Define estilo Fusion para melhor compatibilidade com temas
         app.setStyle("Fusion")

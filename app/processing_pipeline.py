@@ -11,14 +11,14 @@ from typing import Tuple, Optional
 from dataclasses import dataclass, field
 
 from filters import (
-    histogram_percentile,
-    clahe,
     retinex_msr,
     white_balance,
+    temporal_difference,
     apply_lanczos_resize
 )
 from overlay import OverlayConfig, render_timestamp
 from macroblock_filter import MacroblockConfig, apply_macroblock_visualization
+from annotations import AnnotationManager, render_on_frame
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,11 @@ class FilterConfig:
     # Balanço de branco
     wb_enabled: bool = False
     wb_intensity: float = 1.0
+    
+    # Diferença temporal
+    temp_diff_enabled: bool = False
+    temp_diff_gain: float = 5.0
+    temp_diff_step: int = 1
 
 
 @dataclass
@@ -65,7 +70,9 @@ def process_frame(
     frame: np.ndarray,
     timestamp_seconds: float,
     config: PipelineConfig,
-    prev_frame: Optional[np.ndarray] = None
+    prev_frame: Optional[np.ndarray] = None,
+    annotation_manager: Optional[AnnotationManager] = None,
+    frame_index: int = 0
 ) -> np.ndarray:
     """
     Aplica o pipeline completo de processamento a um frame.
@@ -75,12 +82,15 @@ def process_frame(
     2. Visualização de Macroblocos
     3. Redimensionamento (Lanczos)
     4. Sobreposição (timestamp)
+    5. Anotações (retângulos com legendas)
     
     Args:
         frame: Imagem BGR (uint8)
         timestamp_seconds: Timestamp atual para sobreposição
         config: Configuração do pipeline
         prev_frame: Frame anterior (opcional, para análise de macroblocos)
+        annotation_manager: Gerenciador de anotações (opcional)
+        frame_index: Índice do frame atual (para anotações vinculadas a frames)
     
     Returns:
         Imagem BGR processada (uint8)
@@ -106,6 +116,9 @@ def process_frame(
     if filter_cfg.wb_enabled:
         result = white_balance(result, filter_cfg.wb_intensity)
         
+    if filter_cfg.temp_diff_enabled:
+        result = temporal_difference(result, prev_frame, filter_cfg.temp_diff_gain)
+        
     # Aplica visualização de macroblocos (antes do redimensionamento)
     if config.macroblock.enabled:
         # Se houver frame anterior, aplica os mesmos filtros básicos nele para comparação justa
@@ -113,6 +126,10 @@ def process_frame(
         # Idealmente, a análise de macroblocos deve ser feita no raw, mas aqui estamos no meio do pipeline.
         # Vamos passar o prev_frame como veio (geralmente raw do mainwindow)
         result = apply_macroblock_visualization(result, config.macroblock, prev_frame)
+    
+    # Aplica anotações ANTES do redimensionamento (coordenadas originais)
+    if annotation_manager is not None:
+        result = render_on_frame(result, annotation_manager, frame_index)
     
     # Aplica redimensionamento
     if config.resize.enabled:

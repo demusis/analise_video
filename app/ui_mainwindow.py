@@ -14,7 +14,8 @@ Funcionalidades:
 import logging
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List, Union
+from collections import deque
 
 import cv2
 import numpy as np
@@ -25,12 +26,12 @@ from PySide6.QtWidgets import (
     QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QColorDialog, QSlider, QGroupBox, QProgressDialog,
     QMessageBox, QLineEdit, QApplication, QFrame, QSizePolicy,
-    QGridLayout
+    QGridLayout, QListWidget, QTextEdit
 )
 from PySide6.QtCore import Qt, QTimer, Signal, QPoint, QSize
 from PySide6.QtGui import (
     QImage, QPixmap, QAction, QKeySequence, QColor,
-    QIcon, QPainter, QMouseEvent, QFont
+    QIcon, QPainter, QMouseEvent, QFont, QPen
 )
 
 from video_engine import VideoEngine, DecodedFrame, format_timestamp
@@ -46,6 +47,9 @@ from ffmpeg_tools import check_ffmpeg_available
 from styles import (
     DARK_STYLESHEET, PLAYBACK_BUTTON_STYLE, PLAY_BUTTON_STYLE, 
     CAPTURE_BUTTON_STYLE, COLORS
+)
+from annotations import (
+    AnnotationManager, AnnotationRect, AnnotationLine, AnnotationText, suggest_font_size
 )
 
 logger = logging.getLogger(__name__)
@@ -80,11 +84,16 @@ class AppState:
 # ============================================================================
 
 class DraggableVideoLabel(QLabel):
-    """QLabel que suporta arrastar para reposicionar a sobreposição."""
+    """QLabel que suporta arrastar para reposicionar a sobreposição e desenhar anotações."""
     
     overlay_dragged = Signal(int, int)  # x, y
     resized = Signal()  # Emitido ao redimensionar
-
+    
+    # Sinais de anotação
+    annotation_started = Signal(int, int)  # x, y inicial (em coordenadas do frame)
+    annotation_drawing = Signal(int, int, int, int)  # x, y, w, h (em coordenadas do frame)
+    annotation_finished = Signal(int, int, int, int)  # x, y, w, h (em coordenadas do frame)
+    annotation_double_clicked = Signal(int, int)  # x, y (em coordenadas do frame)
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -94,6 +103,14 @@ class DraggableVideoLabel(QLabel):
         self._overlay_enabled = False
         self._overlay_rect = (0, 0, 100, 30)  # x, y, largura, altura
         self._scale_factor = 1.0
+        
+        # Estado de anotação
+        self._annotation_mode = False
+        self._annotation_type = 'rect'  # 'rect' ou 'line'
+        self._drawing_annotation = False
+        self._annotation_start = QPoint()
+        self._annotation_current = QPoint()
+        self._frame_offset = QPoint()  # Offset do frame dentro do label
     
     def set_overlay_info(self, enabled: bool, rect: Tuple[int, int, int, int], scale: float):
         """Atualiza informações de posição da sobreposição para detecção de arrasto."""
@@ -101,10 +118,43 @@ class DraggableVideoLabel(QLabel):
         self._overlay_rect = rect
         self._scale_factor = scale
     
+    def set_annotation_mode(self, enabled: bool, type_: str = 'rect'):
+        """Ativa/desativa modo de desenho de anotação."""
+        self._annotation_mode = enabled
+        self._annotation_type = type_
+        if enabled:
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+            self._drawing_annotation = False
+    
+    def set_frame_offset(self, offset: QPoint):
+        """Define o offset do frame dentro do label (para centralização)."""
+        self._frame_offset = offset
+    
+    def _pos_to_frame_coords(self, pos: QPoint) -> Tuple[int, int]:
+        """Converte posição do widget para coordenadas do frame original."""
+        if self._scale_factor <= 0:
+            return 0, 0
+        x = int((pos.x() - self._frame_offset.x()) / self._scale_factor)
+        y = int((pos.y() - self._frame_offset.y()) / self._scale_factor)
+        return max(0, x), max(0, y)
+    
     def mousePressEvent(self, event: QMouseEvent):
+        pos = event.position().toPoint()
+        
+        # Modo de anotação tem prioridade
+        if self._annotation_mode and event.button() == Qt.LeftButton:
+            self._drawing_annotation = True
+            self._annotation_start = pos
+            self._annotation_current = pos
+            fx, fy = self._pos_to_frame_coords(pos)
+            self.annotation_started.emit(fx, fy)
+            event.accept()
+            return
+        
         if event.button() == Qt.LeftButton and self._overlay_enabled:
             # Verifica se o clique está dentro dos limites da sobreposição
-            pos = event.position().toPoint()
             x, y, w, h = self._overlay_rect
             
             # Escala as coordenadas
@@ -123,8 +173,29 @@ class DraggableVideoLabel(QLabel):
         super().mousePressEvent(event)
     
     def mouseMoveEvent(self, event: QMouseEvent):
+        pos = event.position().toPoint()
+        
+        if self._drawing_annotation:
+            self._annotation_current = pos
+            # Calcula geometria em coordenadas do frame
+            x1, y1 = self._pos_to_frame_coords(self._annotation_start)
+            x2, y2 = self._pos_to_frame_coords(pos)
+            
+            if self._annotation_type == 'line':
+                # Emite coordenadas da ponta atual apenas para feedback se necessário
+                self.annotation_drawing.emit(x1, y1, x2, y2)
+            elif self._annotation_type == 'text':
+                self.annotation_drawing.emit(x2, y2, 0, 0) # x, y do ponto atual
+            else:
+                rx, ry = min(x1, x2), min(y1, y2)
+                rw, rh = abs(x2 - x1), abs(y2 - y1)
+                self.annotation_drawing.emit(rx, ry, rw, rh)
+            
+            self.update()  # Repaint para mostrar desenho temporário
+            event.accept()
+            return
+        
         if self._dragging:
-            pos = event.position().toPoint()
             dx = pos.x() - self._drag_start.x()
             dy = pos.y() - self._drag_start.y()
             
@@ -140,13 +211,79 @@ class DraggableVideoLabel(QLabel):
         super().mouseMoveEvent(event)
     
     def mouseReleaseEvent(self, event: QMouseEvent):
+        if self._drawing_annotation:
+            self._drawing_annotation = False
+            # Calcula geometria final
+            x1, y1 = self._pos_to_frame_coords(self._annotation_start)
+            x2, y2 = self._pos_to_frame_coords(self._annotation_current)
+            
+            dist = ((x2-x1)**2 + (y2-y1)**2)**0.5
+            
+            # Só emite se tiver tamanho mínimo (evita cliques acidentais)
+            # Só emite se tiver tamanho mínimo (evita cliques acidentais)
+            # Para texto, permite clique simples (distancia ~ 0)
+            if dist > 5 or self._annotation_type == 'text':
+                if self._annotation_type == 'line':
+                    # Emite x1, y1, x2, y2 para linha
+                    self.annotation_finished.emit(x1, y1, x2, y2)
+                elif self._annotation_type == 'text':
+                    # Emite x, y (x2, y2 pois é onde soltou)
+                    self.annotation_finished.emit(x2, y2, 0, 0)
+                else:
+                    rx, ry = min(x1, x2), min(y1, y2)
+                    rw, rh = abs(x2 - x1), abs(y2 - y1)
+                    self.annotation_finished.emit(rx, ry, rw, rh)
+            
+            self.update()
+            event.accept()
+            return
+        
         if self._dragging:
             self._dragging = False
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CrossCursor if self._annotation_mode else Qt.ArrowCursor)
             event.accept()
             return
         
         super().mouseReleaseEvent(event)
+    
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        """Duplo clique para editar anotação."""
+        if event.button() == Qt.LeftButton:
+            fx, fy = self._pos_to_frame_coords(event.position().toPoint())
+            self.annotation_double_clicked.emit(fx, fy)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+    
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        
+        # Desenha forma temporária durante arraste
+        if self._drawing_annotation:
+            painter = QPainter(self)
+            
+            if self._annotation_type == 'line':
+                painter.setPen(QPen(QColor(0, 0, 255, 200), 2))  # Azul para linha
+                painter.drawLine(self._annotation_start, self._annotation_current)
+            elif self._annotation_type == 'text':
+                painter.setPen(QPen(QColor(255, 255, 255, 200), 2))
+                painter.drawLine(self._annotation_current.x() - 10, self._annotation_current.y(),
+                               self._annotation_current.x() + 10, self._annotation_current.y())
+                painter.drawLine(self._annotation_current.x(), self._annotation_current.y() - 10,
+                               self._annotation_current.x(), self._annotation_current.y() + 10)
+                painter.drawText(self._annotation_current.x() + 5, self._annotation_current.y() - 5, "T")
+            else:
+                painter.setPen(QColor(0, 255, 0, 200))  # Verde semi-transparente
+                painter.setBrush(QColor(0, 255, 0, 50))
+                
+                x1 = min(self._annotation_start.x(), self._annotation_current.x())
+                y1 = min(self._annotation_start.y(), self._annotation_current.y())
+                w = abs(self._annotation_current.x() - self._annotation_start.x())
+                h = abs(self._annotation_current.y() - self._annotation_start.y())
+                
+                painter.drawRect(x1, y1, w, h)
+            
+            painter.end()
     
     def resizeEvent(self, event):
         self.resized.emit()
@@ -316,6 +453,45 @@ class WhiteBalanceDialog(QDialog):
     
     def get_values(self) -> Tuple[bool, float]:
         return self.enabled_cb.isChecked(), self.intensity_spin.value()
+
+
+class TemporalDiffDialog(QDialog):
+    """Diálogo para configurações do filtro de diferença temporal."""
+    
+    def __init__(self, config: FilterConfig, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.setWindowTitle("Diferença Temporal")
+        self.setup_ui()
+    
+    def setup_ui(self):
+        layout = QFormLayout(self)
+        
+        self.enabled_cb = QCheckBox()
+        self.enabled_cb.setChecked(self.config.temp_diff_enabled)
+        layout.addRow("Habilitado:", self.enabled_cb)
+        
+        self.gain_spin = QDoubleSpinBox()
+        self.gain_spin.setRange(1.0, 50.0)
+        self.gain_spin.setSingleStep(1.0)
+        self.gain_spin.setValue(self.config.temp_diff_gain)
+        layout.addRow("Ganho (Contraste):", self.gain_spin)
+        
+        self.step_spin = QSpinBox()
+        self.step_spin.setRange(1, 100)
+        self.step_spin.setValue(self.config.temp_diff_step)
+        self.step_spin.setSuffix(" frames")
+        layout.addRow("Intervalo de Frames:", self.step_spin)
+        
+        btn_box = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        btn_box.accepted.connect(self.accept)
+        btn_box.rejected.connect(self.reject)
+        layout.addRow(btn_box)
+    
+    def get_values(self) -> Tuple[bool, float, int]:
+        return self.enabled_cb.isChecked(), self.gain_spin.value(), self.step_spin.value()
 
 
 # ============================================================================
@@ -540,13 +716,22 @@ class ResizeDialog(QDialog):
 class ExportDialog(QDialog):
     """Diálogo para configurações de exportação."""
     
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, has_selection: bool = False):
         super().__init__(parent)
+        self.has_selection = has_selection
         self.setWindowTitle("Exportar Vídeo")
         self.setup_ui()
     
     def setup_ui(self):
         layout = QFormLayout(self)
+        
+        # Opção de Alcance
+        self.range_combo = QComboBox()
+        self.range_combo.addItem("Vídeo Completo", "full")
+        if self.has_selection:
+            self.range_combo.addItem("Segmento Selecionado (In/Out)", "selection")
+            self.range_combo.setCurrentIndex(1) # Seleciona segmento por padrão se houver
+        layout.addRow("Alcance:", self.range_combo)
         
         self.preset_combo = QComboBox()
         self.preset_combo.addItem("MP4 (H.264)", ExportPreset.MP4_H264)
@@ -564,11 +749,456 @@ class ExportDialog(QDialog):
         btn_box.rejected.connect(self.reject)
         layout.addRow(btn_box)
     
-    def get_config(self) -> ExportConfig:
-        return ExportConfig(
+    def get_config(self) -> Tuple[ExportConfig, bool]:
+        """Retorna config e flag se é apenas seleção."""
+        config = ExportConfig(
             preset=self.preset_combo.currentData(),
             include_audio=self.audio_cb.isChecked()
         )
+        return config, self.range_combo.currentData() == "selection"
+
+
+# ============================================================================
+# Diálogo de Anotação
+# ============================================================================
+
+class AnnotationDialog(QDialog):
+    """Diálogo para criar/editar anotações (Retângulo e Linha)."""
+    
+    # Sinal para solicitar desenho no frame
+    request_draw_rect = Signal()
+    
+    def __init__(self, parent=None, annotation: Optional[Union[AnnotationRect, AnnotationLine]] = None,
+                 current_frame: int = 0, total_frames: int = 1, video_height: int = 480,
+                 video_width: int = 640, rect: Optional[Tuple[int, int, int, int]] = None):
+        super().__init__(parent)
+        self.annotation = annotation
+        self.current_frame = current_frame
+        self.total_frames = total_frames
+        self.video_height = video_height
+        self.video_width = video_width
+        self.rect = rect  # (x, y, w, h) ou (x1, y1, x2, y2) para nova anotação
+        self.is_edit_mode = annotation is not None
+        
+        if self.is_edit_mode:
+            self._color = QColor(annotation.color[2], annotation.color[1], annotation.color[0])
+            if isinstance(annotation, AnnotationLine):
+                self._type = "line"
+            elif isinstance(annotation, AnnotationText):
+                self._type = "text"
+            else:
+                self._type = "rect"
+        else:
+            self._color = QColor(0, 255, 0)  # Verde padrão
+            self._type = "rect" # Default
+        
+        self.setWindowTitle("Editar Anotação" if self.is_edit_mode else "Nova Anotação")
+        self.setMinimumWidth(450)
+        self.setup_ui()
+    
+    def setup_ui(self):
+        layout = QFormLayout(self)
+        layout.setSpacing(10)
+        
+        # Tipo de Anotação
+        self.type_combo = QComboBox()
+        self.type_combo.addItem("Retângulo", "rect")
+        self.type_combo.addItem("Linha", "line")
+        self.type_combo.addItem("Texto", "text")
+        if self._type == "line":
+            self.type_combo.setCurrentIndex(1)
+        elif self._type == "text":
+            self.type_combo.setCurrentIndex(2)
+            
+        if self.is_edit_mode:
+            self.type_combo.setEnabled(False) # Não permite mudar tipo de anotação existente
+        else:
+            self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+            
+        layout.addRow("Tipo:", self.type_combo)
+        
+        # Legenda
+        self.label_edit = QLineEdit()
+        if self.is_edit_mode:
+            self.label_edit.setText(self.annotation.label)
+        self.label_edit.setPlaceholderText("Texto da legenda (opcional)")
+        layout.addRow("Legenda:", self.label_edit)
+        
+        # Posição da Legenda (apenas para Linha)
+        self.label_pos_combo = QComboBox()
+        self.label_pos_combo.addItem("Centro", "center")
+        self.label_pos_combo.addItem("Início", "start")
+        self.label_pos_combo.addItem("Fim", "end")
+        if self.is_edit_mode and isinstance(self.annotation, AnnotationLine):
+            idx = self.label_pos_combo.findData(self.annotation.label_pos)
+            if idx >= 0: self.label_pos_combo.setCurrentIndex(idx)
+        layout.addRow("Posição Legenda:", self.label_pos_combo)
+        
+        # Notas (apenas para consulta)
+        self.notes_edit = QTextEdit()
+        self.notes_edit.setPlaceholderText("Notas adicionais (não aparecem no vídeo)")
+        self.notes_edit.setMaximumHeight(80)
+        if self.is_edit_mode:
+            self.notes_edit.setText(self.annotation.notes)
+        layout.addRow("Notas:", self.notes_edit)
+        
+        # Separador - Posição
+        sep1 = QFrame()
+        sep1.setFrameShape(QFrame.HLine)
+        sep1.setFrameShadow(QFrame.Sunken)
+        layout.addRow(sep1)
+        
+        # Grupo de Posição
+        self.pos_group = QGroupBox("Geometria")
+        pos_layout = QGridLayout(self.pos_group)
+        
+        # Labels dinâmicos
+        self.lbl_1 = QLabel("X:")
+        self.lbl_2 = QLabel("Y:")
+        self.lbl_3 = QLabel("Largura:")
+        self.lbl_4 = QLabel("Altura:")
+        
+        pos_layout.addWidget(self.lbl_1, 0, 0)
+        self.spin_1 = QSpinBox() # X ou X1
+        self.spin_1.setRange(0, 9999)
+        self.spin_1.setSuffix(" px")
+        pos_layout.addWidget(self.spin_1, 0, 1)
+        
+        pos_layout.addWidget(self.lbl_2, 0, 2)
+        self.spin_2 = QSpinBox() # Y ou Y1
+        self.spin_2.setRange(0, 9999)
+        self.spin_2.setSuffix(" px")
+        pos_layout.addWidget(self.spin_2, 0, 3)
+        
+        pos_layout.addWidget(self.lbl_3, 1, 0)
+        self.spin_3 = QSpinBox() # Width ou X2
+        self.spin_3.setRange(-9999, 9999) # Pode ser negativo se for coordenada relativa? Não, X2 é absoluto
+        self.spin_3.setRange(0, 9999) 
+        self.spin_3.setSuffix(" px")
+        pos_layout.addWidget(self.spin_3, 1, 1)
+        
+        pos_layout.addWidget(self.lbl_4, 1, 2)
+        self.spin_4 = QSpinBox() # Height ou Y2
+        self.spin_4.setRange(0, 9999)
+        self.spin_4.setSuffix(" px")
+        pos_layout.addWidget(self.spin_4, 1, 3)
+        
+        # Inicializa valores
+        self._init_geometry_values()
+        
+        # Botão para selecionar na imagem
+        self.draw_btn = QPushButton("🎯 Selecionar na Imagem")
+        self.draw_btn.setToolTip("Clique e arraste sobre o frame para definir a geometria")
+        self.draw_btn.setStyleSheet("QPushButton { padding: 8px; }")
+        self.draw_btn.clicked.connect(self._on_draw_clicked)
+        pos_layout.addWidget(self.draw_btn, 2, 0, 1, 4)
+        
+        layout.addRow(self.pos_group)
+        
+        # Cor
+        color_layout = QHBoxLayout()
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedSize(60, 25)
+        self._update_color_button()
+        self.color_btn.clicked.connect(self._pick_color)
+        color_layout.addWidget(self.color_btn)
+        color_layout.addStretch()
+        layout.addRow("Cor:", color_layout)
+        
+        # Espessura da linha
+        # Espessura da linha
+        self.thickness_spin = QSpinBox()
+        self.thickness_spin.setRange(1, 10)
+        line_thickness = 2
+        if self.is_edit_mode:
+            line_thickness = getattr(self.annotation, 'line_thickness', 2)
+        self.thickness_spin.setValue(line_thickness)
+        layout.addRow("Espessura:", self.thickness_spin)
+        
+        # Tamanho da fonte
+        font_layout = QHBoxLayout()
+        self.font_size_spin = QSpinBox()
+        self.font_size_spin.setRange(8, 72)
+        if self.is_edit_mode:
+            self.font_size_spin.setValue(self.annotation.font_size)
+        else:
+            self.font_size_spin.setValue(suggest_font_size(self.video_height))
+        font_layout.addWidget(self.font_size_spin)
+        
+        suggest_btn = QPushButton("Sugerir")
+        suggest_btn.setToolTip("Sugere um tamanho legível para a altura do vídeo")
+        suggest_btn.clicked.connect(self._suggest_font_size)
+        font_layout.addWidget(suggest_btn)
+        layout.addRow("Tamanho Fonte:", font_layout)
+        
+        # Separador
+        separator = QFrame()
+        separator.setFrameShape(QFrame.HLine)
+        separator.setFrameShadow(QFrame.Sunken)
+        layout.addRow(separator)
+        
+        # Intervalo de frames
+        frame_group = QGroupBox("Intervalo de Frames")
+        frame_layout = QFormLayout(frame_group)
+        
+        self.frame_start_spin = QSpinBox()
+        self.frame_start_spin.setRange(0, self.total_frames - 1)
+        if self.is_edit_mode:
+            self.frame_start_spin.setValue(self.annotation.frame_start)
+        else:
+            self.frame_start_spin.setValue(self.current_frame)
+        frame_layout.addRow("Frame Inicial:", self.frame_start_spin)
+        
+        self.frame_end_spin = QSpinBox()
+        self.frame_end_spin.setRange(0, self.total_frames - 1)
+        if self.is_edit_mode:
+            self.frame_end_spin.setValue(self.annotation.frame_end)
+        else:
+            self.frame_end_spin.setValue(self.current_frame)
+        frame_layout.addRow("Frame Final:", self.frame_end_spin)
+        
+        self.all_frames_cb = QCheckBox("Aplicar a todos os frames")
+        self.all_frames_cb.stateChanged.connect(self._on_all_frames_changed)
+        frame_layout.addRow(self.all_frames_cb)
+        
+        layout.addRow(frame_group)
+        
+        # Botões
+        btn_layout = QHBoxLayout()
+        
+        if self.is_edit_mode:
+            delete_btn = QPushButton("Excluir")
+            delete_btn.setStyleSheet("background-color: #b91c1c; color: white;")
+            delete_btn.clicked.connect(self._delete_annotation)
+            btn_layout.addWidget(delete_btn)
+        
+        btn_layout.addStretch()
+        
+        cancel_btn = QPushButton("Cancelar")
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(cancel_btn)
+        
+        ok_btn = QPushButton("OK")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self.accept)
+        btn_layout.addWidget(ok_btn)
+        
+        layout.addRow(btn_layout)
+        
+        # Atualiza labels baseado no tipo inicial
+        self._update_type_ui()
+
+    def _init_geometry_values(self):
+        v1, v2, v3, v4 = 0, 0, 100, 100
+        
+        if self.is_edit_mode:
+            if isinstance(self.annotation, AnnotationRect):
+                v1, v2, v3, v4 = self.annotation.x, self.annotation.y, self.annotation.width, self.annotation.height
+            elif isinstance(self.annotation, AnnotationLine):
+                v1, v2, v3, v4 = self.annotation.x1, self.annotation.y1, self.annotation.x2, self.annotation.y2
+            elif isinstance(self.annotation, AnnotationText):
+                v1, v2 = self.annotation.x, self.annotation.y
+                v3, v4 = 0, 0 # Não usa
+        elif self.rect:
+            if len(self.rect) >= 4:
+                v1, v2, v3, v4 = self.rect
+            else: # Ponto apenas (x, y)
+                v1, v2 = self.rect[0], self.rect[1]
+                v3, v4 = 0, 0
+        else:
+            # Default
+            v1 = self.video_width // 4
+            v2 = self.video_height // 4
+            v3 = self.video_width // 2 if self._type == 'rect' else v1 + 100
+            v4 = self.video_height // 2 if self._type == 'rect' else v2 + 100
+            
+        self.spin_1.setValue(v1)
+        self.spin_2.setValue(v2)
+        self.spin_3.setValue(v3)
+        self.spin_4.setValue(v4)
+        
+    def _on_type_changed(self):
+        self._type = self.type_combo.currentData()
+        self._update_type_ui()
+        
+    def _update_type_ui(self):
+        if self._type == "rect":
+            self.lbl_1.setText("X:")
+            self.lbl_2.setText("Y:")
+            self.lbl_3.setText("Largura:")
+            self.lbl_4.setText("Altura:")
+            self.lbl_3.setVisible(True)
+            self.lbl_4.setVisible(True)
+            self.spin_3.setVisible(True)
+            self.spin_4.setVisible(True)
+            self.pos_group.setTitle("Retângulo (X, Y, Largura, Altura)")
+            self.label_pos_combo.setEnabled(False)
+            self.thickness_spin.setEnabled(True)
+        elif self._type == "line":
+            self.lbl_1.setText("X1:")
+            self.lbl_2.setText("Y1:")
+            self.lbl_3.setText("X2:")
+            self.lbl_4.setText("Y2:")
+            self.lbl_3.setVisible(True)
+            self.lbl_4.setVisible(True)
+            self.spin_3.setVisible(True)
+            self.spin_4.setVisible(True)
+            self.pos_group.setTitle("Linha (Ponto Inicial -> Ponto Final)")
+            self.label_pos_combo.setEnabled(True)
+            self.thickness_spin.setEnabled(True)
+        else: # text
+            self.lbl_1.setText("X:")
+            self.lbl_2.setText("Y:")
+            self.lbl_3.setVisible(False)
+            self.lbl_4.setVisible(False)
+            self.spin_3.setVisible(False)
+            self.spin_4.setVisible(False)
+            self.pos_group.setTitle("Posição (X, Y)")
+            self.label_pos_combo.setEnabled(False)
+            self.thickness_spin.setEnabled(False) # Texto não tem espessura de linha
+
+    def _pick_color(self):
+        color = QColorDialog.getColor(self._color, self, "Selecionar Cor")
+        if color.isValid():
+            self._color = color
+            self._update_color_button()
+    
+    def _update_color_button(self):
+        self.color_btn.setStyleSheet(
+            f"background-color: {self._color.name()}; border: 1px solid gray;"
+        )
+    
+    def _suggest_font_size(self):
+        suggested = suggest_font_size(self.video_height)
+        self.font_size_spin.setValue(suggested)
+    
+    def _on_all_frames_changed(self, state):
+        if state == Qt.Checked:
+            self.frame_start_spin.setValue(0)
+            self.frame_end_spin.setValue(self.total_frames - 1)
+            self.frame_start_spin.setEnabled(False)
+            self.frame_end_spin.setEnabled(False)
+        else:
+            self.frame_start_spin.setEnabled(True)
+            self.frame_end_spin.setEnabled(True)
+    
+    def _delete_annotation(self):
+        self._should_delete = True
+        self.reject()
+    
+    def should_delete(self) -> bool:
+        return getattr(self, '_should_delete', False)
+    
+    def get_annotation(self) -> Union[AnnotationRect, AnnotationLine, AnnotationText]:
+        color_bgr = (self._color.blue(), self._color.green(), self._color.red())
+        frame_start = min(self.frame_start_spin.value(), self.frame_end_spin.value())
+        frame_end = max(self.frame_start_spin.value(), self.frame_end_spin.value())
+        
+        v1 = self.spin_1.value()
+        v2 = self.spin_2.value()
+        v3 = self.spin_3.value()
+        v4 = self.spin_4.value()
+        
+        common_args = {
+            'frame_start': frame_start,
+            'frame_end': frame_end,
+            'label': self.label_edit.text(),
+            'notes': self.notes_edit.toPlainText(),
+            'color': color_bgr,
+            'font_size': self.font_size_spin.value(),
+            'visible': True
+        }
+        
+        if self._type == "rect":
+            # Para rect: v1=x, v2=y, v3=w, v4=h
+            args = common_args.copy()
+            args['line_thickness'] = self.thickness_spin.value()
+            args.update({'x': v1, 'y': v2, 'width': v3, 'height': v4})
+            if self.is_edit_mode and isinstance(self.annotation, AnnotationRect):
+                args['id'] = self.annotation.id
+            return AnnotationRect(**args)
+        elif self._type == "line":
+            # Para line: v1=x1, v2=y1, v3=x2, v4=y2
+            args = common_args.copy()
+            args['line_thickness'] = self.thickness_spin.value()
+            args['label_pos'] = self.label_pos_combo.currentData()
+            args.update({'x1': v1, 'y1': v2, 'x2': v3, 'y2': v4})
+            if self.is_edit_mode and isinstance(self.annotation, AnnotationLine):
+                args['id'] = self.annotation.id
+            return AnnotationLine(**args)
+        else: # text
+            args = common_args.copy()
+            # Text não tem thickness ou label_pos
+            args.update({'x': v1, 'y': v2})
+            if self.is_edit_mode and isinstance(self.annotation, AnnotationText):
+                args['id'] = self.annotation.id
+            return AnnotationText(**args)
+    
+    def _on_draw_clicked(self):
+        self._wants_redraw = True
+        self.reject()
+    
+    def wants_redraw(self) -> bool:
+        return getattr(self, '_wants_redraw', False)
+    
+    def get_current_state(self) -> dict:
+        return {
+            'type': self._type,
+            'label': self.label_edit.text(),
+            'notes': self.notes_edit.toPlainText(),
+            'label_pos': self.label_pos_combo.currentData(),
+            'color': self._color,
+            'thickness': self.thickness_spin.value(),
+            'font_size': self.font_size_spin.value(),
+            'frame_start': self.frame_start_spin.value(),
+            'frame_end': self.frame_end_spin.value(),
+            'all_frames': self.all_frames_cb.isChecked(),
+            'v1': self.spin_1.value(),
+            'v2': self.spin_2.value(),
+            'v3': self.spin_3.value(),
+            'v4': self.spin_4.value(),
+            'annotation_id': self.annotation.id if self.is_edit_mode else None
+        }
+    
+    def restore_state(self, state: dict):
+        if 'type' in state:
+            self._type = state['type']
+            idx = self.type_combo.findData(self._type)
+            if idx >= 0: self.type_combo.setCurrentIndex(idx)
+            self._update_type_ui()
+            
+        if 'label' in state: self.label_edit.setText(state['label'])
+        if 'notes' in state: self.notes_edit.setText(state['notes'])
+        if 'label_pos' in state:
+             idx = self.label_pos_combo.findData(state['label_pos'])
+             if idx >= 0: self.label_pos_combo.setCurrentIndex(idx)
+        if 'color' in state:
+            self._color = state['color']
+            self._update_color_button()
+        if 'thickness' in state: self.thickness_spin.setValue(state['thickness'])
+        if 'font_size' in state: self.font_size_spin.setValue(state['font_size'])
+        if 'frame_start' in state: self.frame_start_spin.setValue(state['frame_start'])
+        if 'frame_end' in state: self.frame_end_spin.setValue(state['frame_end'])
+        
+        # Geometria
+        if 'v1' in state: self.spin_1.setValue(state['v1'])
+        if 'v2' in state: self.spin_2.setValue(state['v2'])
+        if 'v3' in state: self.spin_3.setValue(state['v3'])
+        if 'v4' in state: self.spin_4.setValue(state['v4'])
+
+    def set_geometry(self, v1: int, v2: int, v3: int, v4: int):
+        """Atualiza valores geométricos (X/Y/W/H ou X1/Y1/X2/Y2)."""
+        self.spin_1.setValue(v1)
+        self.spin_2.setValue(v2)
+        self.spin_3.setValue(v3)
+        self.spin_4.setValue(v4)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+    
+    # Alias para compatibilidade
+    def set_rect(self, x, y, w, h):
+        self.set_geometry(x, y, w, h)
 
 
 # ============================================================================
@@ -640,6 +1270,223 @@ class MacroblockLegendDialog(QDialog):
         layout.addStretch()
 
 
+class AnnotationManagerDialog(QDialog):
+    """Janela flutuante para gerenciar anotações - sempre visível."""
+    
+    # Sinais para comunicar com MainWindow
+    annotation_selected = Signal(int)  # frame_start da anotação selecionada
+    request_new_annotation = Signal()  # Solicita criar nova anotação
+    request_edit_annotation = Signal(str)  # ID da anotação a editar
+    request_delete_annotation = Signal(str)  # ID da anotação a excluir
+    request_clear_all = Signal()  # Limpar todas as anotações
+    
+    # Sinais para JSON
+    request_export_json = Signal()
+    request_import_json = Signal()
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Gerenciador de Anotações")
+        self.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setMinimumSize(350, 400)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: #1e1e1e;
+                color: #e0e0e0;
+            }}
+            QListWidget {{
+                background-color: #2d2d2d;
+                color: #e0e0e0;
+                border: 1px solid #3e3e3e;
+                font-size: 12px;
+            }}
+            QListWidget::item {{
+                padding: 8px;
+                border-bottom: 1px solid #3e3e3e;
+            }}
+            QListWidget::item:selected {{
+                background-color: #0078d4;
+            }}
+            QPushButton {{
+                background-color: #3e3e3e;
+                color: #e0e0e0;
+                border: none;
+                padding: 8px 16px;
+                border-radius: 4px;
+            }}
+            QPushButton:hover {{
+                background-color: #505050;
+            }}
+            QPushButton:pressed {{
+                background-color: #606060;
+            }}
+            QPushButton:disabled {{
+                background-color: #2d2d2d;
+                color: #707070;
+            }}
+        """)
+        
+        self._annotation_ids: List[str] = []  # IDs correspondentes aos itens da lista
+        self._setup_ui()
+    
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        
+        # Título
+        title = QLabel("📝 Anotações")
+        title.setStyleSheet("font-weight: bold; font-size: 14px; margin-bottom: 5px;")
+        layout.addWidget(title)
+        
+        # Lista de anotações
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.list_widget.itemSelectionChanged.connect(self._update_buttons)
+        layout.addWidget(self.list_widget)
+        
+        # Botões de ação (Edição)
+        btn_layout = QHBoxLayout()
+        
+        self.new_btn = QPushButton("➕ Novo")
+        self.new_btn.setToolTip("Criar nova anotação no frame atual")
+        self.new_btn.clicked.connect(self._on_new_clicked)
+        btn_layout.addWidget(self.new_btn)
+        
+        self.edit_btn = QPushButton("✏️ Editar")
+        self.edit_btn.setToolTip("Editar anotação selecionada")
+        self.edit_btn.clicked.connect(self._on_edit_clicked)
+        self.edit_btn.setEnabled(False)
+        btn_layout.addWidget(self.edit_btn)
+        
+        self.delete_btn = QPushButton("🗑️ Excluir")
+        self.delete_btn.setToolTip("Excluir anotação selecionada")
+        self.delete_btn.setStyleSheet("background-color: #8b0000;")
+        self.delete_btn.clicked.connect(self._on_delete_clicked)
+        self.delete_btn.setEnabled(False)
+        btn_layout.addWidget(self.delete_btn)
+        
+        layout.addLayout(btn_layout)
+        
+        # Separador
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        layout.addWidget(sep)
+        
+        # Botões de Arquivo (JSON)
+        json_layout = QHBoxLayout()
+        
+        self.import_btn = QPushButton("📂 Importar JSON")
+        self.import_btn.clicked.connect(self.request_import_json.emit)
+        json_layout.addWidget(self.import_btn)
+        
+        self.export_btn = QPushButton("💾 Exportar JSON")
+        self.export_btn.clicked.connect(self.request_export_json.emit)
+        json_layout.addWidget(self.export_btn)
+        
+        layout.addLayout(json_layout)
+        
+        # Botão limpar tudo
+        self.clear_btn = QPushButton("🧹 Limpar Tudo")
+        self.clear_btn.setStyleSheet("background-color: #500000; margin-top: 5px;")
+        self.clear_btn.clicked.connect(self.request_clear_all.emit)
+        layout.addWidget(self.clear_btn)
+        
+        # Segunda linha de botões
+        btn_layout2 = QHBoxLayout()
+        
+        self.goto_btn = QPushButton("🎯 Ir para Frame")
+        self.goto_btn.setToolTip("Navegar para o frame inicial da anotação")
+        self.goto_btn.clicked.connect(self._on_goto_clicked)
+        self.goto_btn.setEnabled(False)
+        btn_layout2.addWidget(self.goto_btn)
+        
+        self.clear_btn = QPushButton("🧹 Limpar Tudo")
+        self.clear_btn.setToolTip("Remover todas as anotações")
+        self.clear_btn.clicked.connect(self._on_clear_clicked)
+        self.clear_btn.setStyleSheet(self.clear_btn.styleSheet() + "QPushButton { color: #ff6b6b; }")
+        btn_layout2.addWidget(self.clear_btn)
+        
+        layout.addLayout(btn_layout2)
+        
+        # Info
+        self.info_label = QLabel("Nenhuma anotação")
+        self.info_label.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(self.info_label)
+    
+    def update_list(self, annotations: List['AnnotationRect']):
+        """Atualiza a lista de anotações."""
+        self.list_widget.clear()
+        self._annotation_ids.clear()
+        
+        for ann in annotations:
+            # Formata o texto do item
+            label = ann.label if ann.label else "(sem legenda)"
+            if ann.frame_start == ann.frame_end:
+                frame_info = f"Frame {ann.frame_start}"
+            else:
+                frame_info = f"Frames {ann.frame_start}-{ann.frame_end}"
+            
+            item_text = f"{label}\n{frame_info}"
+            self.list_widget.addItem(item_text)
+            self._annotation_ids.append(ann.id)
+        
+        count = len(annotations)
+        self.info_label.setText(f"{count} anotação(ões)" if count > 0 else "Nenhuma anotação")
+        self.clear_btn.setEnabled(count > 0)
+        self._update_buttons()
+    
+    def _update_buttons(self):
+        """Atualiza estado dos botões baseado na seleção."""
+        has_selection = len(self.list_widget.selectedItems()) > 0
+        self.edit_btn.setEnabled(has_selection)
+        self.delete_btn.setEnabled(has_selection)
+        self.goto_btn.setEnabled(has_selection)
+    
+    def _get_selected_id(self) -> Optional[str]:
+        """Retorna o ID da anotação selecionada."""
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._annotation_ids):
+            return self._annotation_ids[row]
+        return None
+    
+    def _on_new_clicked(self):
+        self.request_new_annotation.emit()
+    
+    def _on_edit_clicked(self):
+        ann_id = self._get_selected_id()
+        if ann_id:
+            self.request_edit_annotation.emit(ann_id)
+    
+    def _on_delete_clicked(self):
+        ann_id = self._get_selected_id()
+        if ann_id:
+            self.request_delete_annotation.emit(ann_id)
+    
+    def _on_goto_clicked(self):
+        row = self.list_widget.currentRow()
+        if row >= 0:
+            # Extrai o frame_start do texto do item
+            # (podemos melhorar isso armazenando os dados)
+            ann_id = self._get_selected_id()
+            if ann_id:
+                self.annotation_selected.emit(row)  # MainWindow busca o frame pelo ID
+    
+    def _on_clear_clicked(self):
+        reply = QMessageBox.question(
+            self, "Confirmar",
+            "Excluir todas as anotações?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.request_clear_all.emit()
+    
+    def _on_item_double_clicked(self, item):
+        """Duplo clique edita a anotação."""
+        self._on_edit_clicked()
+
+
 class MainWindow(QMainWindow):
     """Janela principal da aplicação."""
     
@@ -650,8 +1497,18 @@ class MainWindow(QMainWindow):
         self.video_engine = VideoEngine(self)
         self.current_raw_frame: Optional[np.ndarray] = None
         self.prev_raw_frame: Optional[np.ndarray] = None
+        self.frame_buffer: deque = deque(maxlen=101) # Buffer para Diferença Temporal
         self.current_timestamp: float = 0.0
         self.current_pict_type: str = "?"
+        
+        # Marcadores de Corte
+        self.marker_in: Optional[int] = None
+        self.marker_out: Optional[int] = None
+        self.loop_enabled: bool = False
+        
+        # Gerenciador de Anotações
+        self.annotation_manager = AnnotationManager()
+        self._annotation_mode: bool = False
         
         self.setWindowTitle("Visualizador Forense de Vídeo")
         self.setMinimumSize(900, 700)
@@ -752,6 +1609,10 @@ class MainWindow(QMainWindow):
         self.pict_type_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-weight: bold; margin-right: 15px;")
         self.status_bar.addPermanentWidget(self.pict_type_label)
 
+        self.markers_label = QLabel("")
+        self.markers_label.setStyleSheet(f"color: {COLORS['accent']}; font-weight: bold; margin-right: 15px;")
+        self.status_bar.addPermanentWidget(self.markers_label)
+
         self.frame_label = QLabel("Nenhum vídeo carregado")
         self.status_bar.addPermanentWidget(self.frame_label)
     
@@ -811,6 +1672,12 @@ class MainWindow(QMainWindow):
         wb_action.triggered.connect(self._show_wb_dialog)
         filters_menu.addAction(wb_action)
         
+        filters_menu.addSeparator()
+        
+        temp_diff_action = QAction("&Diferença Temporal...", self)
+        temp_diff_action.triggered.connect(self._show_temp_diff_dialog)
+        filters_menu.addAction(temp_diff_action)
+        
         # Menu Análise
         analysis_menu = menubar.addMenu("&Análise")
         
@@ -851,6 +1718,29 @@ class MainWindow(QMainWindow):
         self.step_fwd_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
         self.step_fwd_btn.clicked.connect(self._step_forward)
         toolbar.addWidget(self.step_fwd_btn)
+        
+        toolbar.addSeparator()
+        
+        # Marcadores
+        in_action = QAction("[", self)
+        in_action.setToolTip("Definir Marcador de Entrada ( [ )")
+        in_action.triggered.connect(self._set_marker_in)
+        in_btn = QPushButton("[")
+        in_btn.setFixedSize(28, 28)
+        in_btn.setCursor(Qt.PointingHandCursor)
+        in_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
+        in_btn.clicked.connect(self._set_marker_in)
+        toolbar.addWidget(in_btn)
+        
+        out_action = QAction("]", self)
+        out_action.setToolTip("Definir Marcador de Saída ( ] )")
+        out_action.triggered.connect(self._set_marker_out)
+        out_btn = QPushButton("]")
+        out_btn.setFixedSize(28, 28)
+        out_btn.setCursor(Qt.PointingHandCursor)
+        out_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
+        out_btn.clicked.connect(self._set_marker_out)
+        toolbar.addWidget(out_btn)
         
         toolbar.addSeparator()
         
@@ -898,26 +1788,59 @@ class MainWindow(QMainWindow):
         self.capture_btn.setStyleSheet(CAPTURE_BUTTON_STYLE)
         self.capture_btn.clicked.connect(self._capture_frame)
         toolbar.addWidget(self.capture_btn)
+        
+        toolbar.addSeparator()
+        
+        # Loop (R)
+        self.loop_btn = QPushButton("R")
+        self.loop_btn.setToolTip("Repetir Segmento (R)")
+        self.loop_btn.setFixedSize(28, 28)
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setCursor(Qt.PointingHandCursor)
+        self.loop_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
+        self.loop_btn.clicked.connect(self._toggle_loop)
+        toolbar.addWidget(self.loop_btn)
+        
+        toolbar.addSeparator()
+        
+        # Botão de Anotação
+        self.annotation_btn = QPushButton("📝")
+        self.annotation_btn.setToolTip("Modo Anotação - Desenhar retângulos (A)")
+        self.annotation_btn.setFixedSize(32, 28)
+        self.annotation_btn.setCheckable(True)
+        self.annotation_btn.setCursor(Qt.PointingHandCursor)
+        self.annotation_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
+        self.annotation_btn.clicked.connect(self._toggle_annotation_mode)
+        toolbar.addWidget(self.annotation_btn)
     
+    def _add_action(self, name, shortcut, slot):
+        """Método auxiliar para adicionar ações com atalhos."""
+        action = QAction(name, self)
+        action.setShortcut(shortcut)
+        action.triggered.connect(slot)
+        self.addAction(action)
+        return action
+
     def _setup_shortcuts(self):
         """Configura atalhos de teclado."""
         # Espaço para reproduzir/parar
-        play_action = QAction(self)
-        play_action.setShortcut(Qt.Key_Space)
-        play_action.triggered.connect(self._toggle_play)
-        self.addAction(play_action)
+        self._add_action("Play/Pause", Qt.Key_Space, self._toggle_play)
         
-        # Seta esquerda para retroceder
-        back_action = QAction(self)
-        back_action.setShortcut(Qt.Key_Left)
-        back_action.triggered.connect(self._step_backward)
-        self.addAction(back_action)
+        # Setas para navegação frame a frame
+        self._add_action("Anterior", Qt.Key_Left, self._step_backward)
+        self._add_action("Próximo", Qt.Key_Right, self._step_forward)
         
-        # Seta direita para avançar
-        fwd_action = QAction(self)
-        fwd_action.setShortcut(Qt.Key_Right)
-        fwd_action.triggered.connect(self._step_forward)
-        self.addAction(fwd_action)
+        # Atalhos de Marcadores ([ e ])
+        self._add_action("Set In [", QKeySequence("["), self._set_marker_in)
+        self._add_action("Set Out ]", QKeySequence("]"), self._set_marker_out)
+        
+        # Mantém I e O como alternativos
+        self._add_action("Set In (I)", QKeySequence("I"), self._set_marker_in)
+        self._add_action("Set Out (O)", QKeySequence("O"), self._set_marker_out)
+        
+        self._add_action("Toggle Loop", QKeySequence("R"), self._toggle_loop)
+        
+        self._add_action("Clear Markers", QKeySequence("Ctrl+Shift+X"), self._clear_markers)
         
         # Ctrl+Enter para capturar
         capture_action = QAction(self)
@@ -942,13 +1865,23 @@ class MainWindow(QMainWindow):
         l_action.setShortcut(Qt.Key_L)
         l_action.triggered.connect(self._speed_forward)
         self.addAction(l_action)
+        
+        # A - Toggle modo anotação
+        a_action = QAction(self)
+        a_action.setShortcut(Qt.Key_A)
+        a_action.triggered.connect(self._toggle_annotation_mode)
+        self.addAction(a_action)
     
     def _connect_signals(self):
-        """Conecta sinais do motor de vídeo."""
+        """Conecta sinais do motor de vídeo e viewport."""
         self.video_engine.frame_ready.connect(self._on_frame_ready)
         self.video_engine.playback_finished.connect(self._on_playback_finished)
         self.video_engine.error_occurred.connect(self._on_error)
         self.video_engine.speed_changed.connect(self._on_speed_changed)
+        
+        # Sinais de anotação do viewport
+        self.viewport.annotation_finished.connect(self._on_annotation_finished)
+        self.viewport.annotation_double_clicked.connect(self._on_annotation_double_clicked)
     
     def _check_ffmpeg(self):
         """Verifica se o FFmpeg está disponível e mostra aviso se não estiver."""
@@ -983,6 +1916,11 @@ class MainWindow(QMainWindow):
         
         if self.video_engine.open(path):
             self.state.current_video_path = path
+            self.frame_buffer.clear() # Limpa buffer ao abrir novo vídeo
+            self.marker_in = None # Reseta marcadores
+            self.marker_out = None
+            self._update_markers_ui()
+            self.status_bar.showMessage(f"Vídeo carregado: {Path(path).name}")
             self.state.fps = self.video_engine.fps
             self.state.total_frames = self.video_engine.total_frames
             self.state.duration = self.video_engine.duration
@@ -1112,6 +2050,9 @@ class MainWindow(QMainWindow):
         self.current_timestamp = decoded_frame.timestamp_seconds
         self.current_pict_type = decoded_frame.pict_type
         
+        # Gerencia buffer para Diferença Temporal
+        self.frame_buffer.append(self.current_raw_frame.copy())
+        
         self._update_display()
     
     def _toggle_macroblock_filter(self, checked: bool):
@@ -1175,12 +2116,27 @@ class MainWindow(QMainWindow):
         if self.current_raw_frame is None:
             return
         
+        # Seleciona o frame de referência para Diferença Temporal
+        ref_frame = self.prev_raw_frame
+        filter_cfg = self.state.pipeline.filters
+        if filter_cfg.temp_diff_enabled and filter_cfg.temp_diff_step > 1:
+            step = filter_cfg.temp_diff_step
+            if len(self.frame_buffer) > step:
+                # O frame atual é o último (índice -1)
+                # O frame step atrás é o de índice -(step + 1)
+                ref_frame = self.frame_buffer[-(step + 1)]
+            else:
+                # Se não tem frames suficientes no buffer, usa o mais antigo disponível
+                ref_frame = self.frame_buffer[0]
+        
         # Aplica pipeline de processamento
         processed = process_frame(
             self.current_raw_frame,
             self.current_timestamp,
             self.state.pipeline,
-            self.prev_raw_frame
+            ref_frame,
+            annotation_manager=self.annotation_manager,
+            frame_index=self.state.current_frame_index
         )
         
         # Converte para QImage
@@ -1207,15 +2163,27 @@ class MainWindow(QMainWindow):
         
         self.viewport.setPixmap(scaled)
         
+        # Calcula offset de centralização (o pixmap é centralizado no label)
+        label_w = self.viewport.width()
+        label_h = self.viewport.height()
+        offset_x = (label_w - scaled.width()) // 2
+        offset_y = (label_h - scaled.height()) // 2
+        
+        # Calcula fator de escala
+        scale = scaled.width() / w if w > 0 else 1.0
+        
+        # Atualiza viewport com informações de escala e offset para anotações
+        self.viewport.set_frame_offset(QPoint(offset_x, offset_y))
+        self.viewport._scale_factor = scale
+        
         # Atualiza informações de sobreposição para arrasto
         if self.state.pipeline.overlay.enabled:
             from overlay import get_timestamp_bounds
             tw, th = get_timestamp_bounds(self.state.pipeline.overlay)
             ox, oy = self.state.pipeline.overlay.position
-            scale = scaled.width() / w if w > 0 else 1.0
             self.viewport.set_overlay_info(True, (ox, oy, tw + 10, th + 10), scale)
         else:
-            self.viewport.set_overlay_info(False, (0, 0, 0, 0), 1.0)
+            self.viewport.set_overlay_info(False, (0, 0, 0, 0), scale)
         
         # Atualiza barra de status
         
@@ -1269,55 +2237,55 @@ class MainWindow(QMainWindow):
         """Captura o frame atual em PNG."""
         if self.current_raw_frame is None:
             return
-        
-        # Obtém diretório de saída
-        default_dir = ""
-        if self.state.current_video_path:
-            default_dir = str(Path(self.state.current_video_path).parent)
-        
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Salvar Frame",
-            default_dir,
-            "Imagem PNG (*.png)"
-        )
-        
-        if not save_path:
-            return
-        
-        # Aplica processamento
+            
+        # Aplica processamento (inclui filtros, ferramentas e anotações)
         processed = process_frame(
             self.current_raw_frame,
             self.current_timestamp,
-            self.state.pipeline
+            self.state.pipeline,
+            annotation_manager=self.annotation_manager,
+            frame_index=self.state.current_frame_index
         )
         
-        # Gera nome do arquivo
+        # Determina nomes e caminhos
         if self.state.current_video_path:
-            basename = Path(self.state.current_video_path).stem
+            video_path = Path(self.state.current_video_path)
+            video_dir = video_path.parent
+            video_name = video_path.stem
         else:
-            basename = "frame"
-        
+            # Fallback se não houver vídeo carregado (improvável, mas seguro)
+            video_dir = Path.cwd()
+            video_name = "video_desconhecido"
+            
+        # Cria subdiretório com mesmo nome do vídeo
+        target_dir = video_dir / video_name
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logger.error(f"Erro ao criar diretório {target_dir}: {e}")
+            self.status_bar.showMessage(f"Erro ao criar diretório de captura: {e}", 5000)
+            return
+
+        # Formata nome do arquivo: NomeVideo_Frame_Timestamp
         idx = self.state.current_frame_index
+        # format_timestamp retorna HH:MM:SS.SSS, substituímos : por - para ser válido no Windows
         ts = format_timestamp(self.current_timestamp).replace(":", "-")
         
-        # Garante extensão .png
-        if not save_path.lower().endswith('.png'):
-            save_path += '.png'
+        filename = f"{video_name}_{idx}_{ts}.png"
+        final_path = target_dir / filename
         
-        # Insere informações do frame no nome do arquivo
-        save_dir = Path(save_path).parent
-        save_name = f"{basename}_frame_{idx}_{ts}.png"
-        final_path = save_dir / save_name
-        
-        # Salva como RGB (não BGR)
-        rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
-        from PIL import Image
-        img = Image.fromarray(rgb)
-        img.save(str(final_path))
-        
-        self.status_bar.showMessage(f"Salvo: {final_path}", 3000)
-        logger.info(f"Frame capturado em: {final_path}")
+        try:
+            # Salva como RGB (não BGR) e usa Pillow para salvar
+            rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
+            from PIL import Image
+            img = Image.fromarray(rgb)
+            img.save(str(final_path))
+            
+            self.status_bar.showMessage(f"Frame capturado: {filename}", 3000)
+            logger.info(f"Frame salvo em: {final_path}")
+        except Exception as e:
+            logger.error(f"Erro ao salvar frame em {final_path}: {e}")
+            self.status_bar.showMessage(f"Erro ao salvar frame: {e}", 5000)
     
     # ========================================================================
     # Diálogos
@@ -1392,6 +2360,75 @@ class MainWindow(QMainWindow):
             self.state.pipeline.filters.wb_enabled = enabled
             self.state.pipeline.filters.wb_intensity = intensity
             self._update_display()
+
+    def _show_temp_diff_dialog(self):
+        """Exibe diálogo do filtro de diferença temporal."""
+        dialog = TemporalDiffDialog(self.state.pipeline.filters, self)
+        if dialog.exec() == QDialog.Accepted:
+            enabled, gain, step = dialog.get_values()
+            self.state.pipeline.filters.temp_diff_enabled = enabled
+            self.state.pipeline.filters.temp_diff_gain = gain
+            self.state.pipeline.filters.temp_diff_step = step
+            self._update_display()
+
+    # ========================================================================
+    # Marcadores
+    # ========================================================================
+
+    def _set_marker_in(self):
+        """Define o frame atual como ponto de início."""
+        if not self.video_engine.is_open():
+            return
+        self.marker_in = self.state.current_frame_index
+        self.video_engine.marker_in = self.marker_in
+        if self.marker_out is not None and self.marker_out < self.marker_in:
+            self.marker_out = None
+        self._update_markers_ui()
+        self.status_bar.showMessage(f"Início definido: {self.marker_in}", 2000)
+
+    def _set_marker_out(self):
+        """Define o frame atual como ponto de fim."""
+        if not self.video_engine.is_open():
+            return
+        self.marker_out = self.state.current_frame_index
+        self.video_engine.marker_out = self.marker_out
+        if self.marker_in is not None and self.marker_in > self.marker_out:
+            self.marker_in = None
+        self._update_markers_ui()
+        self.status_bar.showMessage(f"Fim definido: {self.marker_out}", 2000)
+
+    def _clear_markers(self):
+        """Limpa os marcadores."""
+        self.marker_in = None
+        self.marker_out = None
+        self.video_engine.marker_in = None
+        self.video_engine.marker_out = None
+        self._update_markers_ui()
+        self.status_bar.showMessage("Marcadores limpos", 2000)
+
+    def _update_markers_ui(self):
+        """Atualiza a exibição de marcadores."""
+        if self.marker_in is None and self.marker_out is None:
+            self.markers_label.setText("")
+            return
+            
+        in_str = str(self.marker_in) if self.marker_in is not None else "?"
+        out_str = str(self.marker_out) if self.marker_out is not None else "?"
+        loop_str = " [LOOP]" if self.loop_enabled else ""
+        self.markers_label.setText(f"[ {in_str} ... {out_str} ]{loop_str}")
+
+    def _toggle_loop(self):
+        """Alterna o estado de repetição (loop)."""
+        self.loop_enabled = not self.loop_enabled
+        self.video_engine.loop_enabled = self.loop_enabled
+        self.loop_btn.setChecked(self.loop_enabled)
+        # Atualiza estilo do botão para destacar quando ativo
+        if self.loop_enabled:
+            self.loop_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE + "border: 2px solid " + COLORS['accent'] + ";")
+        else:
+            self.loop_btn.setStyleSheet(PLAYBACK_BUTTON_STYLE)
+        self._update_markers_ui()
+        self.status_bar.showMessage(f"Loop {'ativado' if self.loop_enabled else 'desativado'}", 2000)
     
     # ========================================================================
     # Exportação
@@ -1415,87 +2452,420 @@ class MainWindow(QMainWindow):
             return
         
         # Exibe diálogo de exportação
-        export_dialog = ExportDialog(self)
+        has_selection = (self.marker_in is not None or self.marker_out is not None)
+        export_dialog = ExportDialog(self, has_selection)
         if export_dialog.exec() != QDialog.Accepted:
             return
+            
+        export_config, only_selection = export_dialog.get_config()
         
-        export_config = export_dialog.get_config()
+        # Se for apenas seleção, aplica os marcadores
+        if only_selection:
+            export_config.start_frame = self.marker_in if self.marker_in is not None else 0
+            export_config.end_frame = self.marker_out if self.marker_out is not None else (self.state.total_frames - 1)
+        
+        # Pede caminho de saída
         ext = get_export_extension(export_config.preset)
-        
-        # Obtém caminho de saída
         default_name = ""
         if self.state.current_video_path:
             default_name = Path(self.state.current_video_path).stem + "_processado" + ext
-        
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Exportar Vídeo",
-            default_name,
-            f"Vídeo (*{ext})"
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar Vídeo", default_name, f"Vídeo (*{ext})"
         )
         
-        if not save_path:
+        if not out_path:
             return
         
-        if not save_path.lower().endswith(ext):
-            save_path += ext
-        
-        # Cria diálogo de progresso
-        progress = QProgressDialog(
-            "Exportando vídeo...",
-            "Cancelar",
-            0,
-            self.state.total_frames,
-            self
-        )
+        # Diálogo de progresso
+        progress = QProgressDialog("Exportando vídeo...", "Cancelar", 0, 100, self)
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
         
-        cancelled = False
-        
-        def progress_callback(current: int, total: int) -> bool:
-            nonlocal cancelled
-            progress.setValue(current)
-            
-            # Atualiza texto com percentual
-            if total > 0:
-                percent = int((current / total) * 100)
-                progress.setLabelText(f"Exportando vídeo... {percent}%")
-                
-            QApplication.processEvents()
+        def progress_callback(current, total):
             if progress.wasCanceled():
-                cancelled = True
                 return False
+            progress.setValue(int(current / total * 100))
+            QApplication.processEvents()
             return True
         
         # Executa exportação
-        success = export_video(
+        ok = export_video(
             self.video_engine,
-            save_path,
+            out_path,
             self.state.pipeline,
             export_config,
-            progress_callback
+            progress_callback,
+            annotation_manager=self.annotation_manager
         )
         
         progress.close()
         
-        if cancelled:
-            self.status_bar.showMessage("Exportação cancelada", 3000)
-        elif success:
-            QMessageBox.information(
-                self, "Exportação Concluída",
-                f"Vídeo exportado para:\n{save_path}"
-            )
+        if ok:
+            QMessageBox.information(self, "Exportar", f"Vídeo exportado com sucesso para:\n{out_path}")
         else:
-            QMessageBox.critical(
-                self, "Falha na Exportação",
-                "Falha ao exportar o vídeo. Verifique o log para detalhes."
+            QMessageBox.critical(self, "Exportar", "Ocorreu um erro durante a exportação. Verifique os logs.")
+    
+    # ========================================================================
+    # Anotações
+    # ========================================================================
+    
+    def _toggle_annotation_mode(self):
+        """Abre/fecha janela de gerenciamento de anotações."""
+        if not self.video_engine.is_open():
+            self.status_bar.showMessage("Abra um vídeo primeiro", 3000)
+            return
+        
+        # Cria a janela se não existir
+        if not hasattr(self, 'annotation_manager_dialog'):
+            self.annotation_manager_dialog = AnnotationManagerDialog(None)  # None para janela independente
+            
+            # Conecta sinais
+            self.annotation_manager_dialog.request_new_annotation.connect(self._on_request_new_annotation)
+            self.annotation_manager_dialog.request_edit_annotation.connect(self._on_request_edit_annotation)
+            self.annotation_manager_dialog.request_delete_annotation.connect(self._on_request_delete_annotation)
+            self.annotation_manager_dialog.request_clear_all.connect(self._on_request_clear_annotations)
+            self.annotation_manager_dialog.annotation_selected.connect(self._on_annotation_goto_frame)
+            
+            # Conecta sinais JSON
+            self.annotation_manager_dialog.request_export_json.connect(self._on_request_export_json)
+            self.annotation_manager_dialog.request_import_json.connect(self._on_request_import_json)
+        
+        # Toggle visibilidade
+        if self.annotation_manager_dialog.isVisible():
+            self.annotation_manager_dialog.hide()
+            self.annotation_btn.setChecked(False)
+        else:
+            self._refresh_annotation_list()
+            self.annotation_manager_dialog.show()
+            self.annotation_manager_dialog.raise_()
+            self.annotation_manager_dialog.activateWindow()
+            self.annotation_btn.setChecked(True)
+            
+            # Posiciona ao lado da janela principal
+            geo = self.geometry()
+            self.annotation_manager_dialog.move(geo.x() + geo.width() + 10, geo.y())
+    
+    def _refresh_annotation_list(self):
+        """Atualiza a lista de anotações na janela de gerenciamento."""
+        if hasattr(self, 'annotation_manager_dialog'):
+            self.annotation_manager_dialog.update_list(self.annotation_manager.get_all())
+    
+    def _on_request_new_annotation(self):
+        """Abre diálogo para criar nova anotação no frame atual."""
+        if not self.video_engine.is_open():
+            return
+        
+        # Cria retângulo padrão no centro do frame
+        default_w = max(100, self.state.width // 4)
+        default_h = max(100, self.state.height // 4)
+        default_x = (self.state.width - default_w) // 2
+        default_y = (self.state.height - default_h) // 2
+        
+        # Estado para preservar entre iterações
+        preserved_state = None
+        current_rect = (default_x, default_y, default_w, default_h)
+        
+        while True:
+            dialog = AnnotationDialog(
+                parent=self,
+                annotation=None,
+                current_frame=self.state.current_frame_index,
+                total_frames=self.state.total_frames,
+                video_height=self.state.height,
+                video_width=self.state.width,
+                rect=current_rect
             )
+            
+            # Restaura estado anterior se houver
+            if preserved_state:
+                dialog.restore_state(preserved_state)
+            
+            self._active_annotation_dialog = dialog
+            result = dialog.exec()
+            
+            # Verifica se quer redesenhar
+            if dialog.wants_redraw():
+                # Salva estado atual
+                preserved_state = dialog.get_current_state()
+                self._active_annotation_dialog = None
+                
+                # Entra em modo de desenho e aguarda
+                self._pending_redraw_state = preserved_state
+                self._pending_redraw_is_edit = False
+                
+                # Determina tipo
+                annot_type = preserved_state.get('type', 'rect')
+                self.viewport.set_annotation_mode(True, annot_type)
+                
+                msg = "🎯 Clique e arraste para definir o retângulo"
+                if annot_type == 'line':
+                    msg = "🎯 Clique e arraste para definir a linha"
+                elif annot_type == 'text':
+                    msg = "🎯 Clique para definir a posição do texto"
+                self.status_bar.showMessage(msg, 0)
+                return  # Sai - o fluxo continua em _on_annotation_finished
+            
+            # Resultado normal
+            if result == QDialog.Accepted:
+                annotation = dialog.get_annotation()
+                self.annotation_manager.add(annotation)
+                self._update_display()
+                self._refresh_annotation_list()
+                self.status_bar.showMessage(
+                    f"Anotação criada: '{annotation.label}' [frames {annotation.frame_start}-{annotation.frame_end}]",
+                    3000
+                )
+            
+            self._active_annotation_dialog = None
+            break  # Sai do loop
+    
+    def _on_request_edit_annotation(self, ann_id: str):
+        """Edita a anotação com o ID especificado."""
+        annotation = self.annotation_manager.get_by_id(ann_id)
+        if annotation is None:
+            return
+        
+        # Estado para preservar entre iterações
+        preserved_state = None
+        
+        while True:
+            dialog = AnnotationDialog(
+                parent=self,
+                annotation=annotation,
+                current_frame=self.state.current_frame_index,
+                total_frames=self.state.total_frames,
+                video_height=self.state.height,
+                video_width=self.state.width
+            )
+            
+            # Restaura estado anterior se houver (inclui novas coordenadas)
+            if preserved_state:
+                dialog.restore_state(preserved_state)
+            
+            self._active_annotation_dialog = dialog
+            result = dialog.exec()
+            
+            # Verifica se quer redesenhar
+            if dialog.wants_redraw():
+                # Salva estado atual
+                preserved_state = dialog.get_current_state()
+                self._active_annotation_dialog = None
+                
+                # Entra em modo de desenho e aguarda
+                self._pending_redraw_state = preserved_state
+                self._pending_redraw_is_edit = True
+                
+                # Determina tipo
+                annot_type = preserved_state.get('type', 'rect')
+                self.viewport.set_annotation_mode(True, annot_type)
+                
+                msg = "🎯 Clique e arraste para definir o retângulo" if annot_type == 'rect' else "🎯 Clique e arraste para definir a linha"
+                self.status_bar.showMessage(msg, 0)
+                return
+            
+            # Resultado normal
+            if result == QDialog.Accepted:
+                updated = dialog.get_annotation()
+                self.annotation_manager.update(updated)
+                self._update_display()
+                self._refresh_annotation_list()
+                self.status_bar.showMessage("Anotação atualizada", 2000)
+            
+            self._active_annotation_dialog = None
+            break  # Sai do loop
+    
+    def _on_request_delete_annotation(self, ann_id: str):
+        """Exclui a anotação com o ID especificado."""
+        self.annotation_manager.remove(ann_id)
+        self._update_display()
+        self._refresh_annotation_list()
+        self.status_bar.showMessage("Anotação excluída", 2000)
+    
+    def _on_request_clear_annotations(self):
+        """Limpa todas as anotações."""
+        self.annotation_manager.clear()
+        self._update_display()
+        self._refresh_annotation_list()
+        self.status_bar.showMessage("Todas as anotações foram removidas", 3000)
+
+    def _on_request_export_json(self):
+        """Exporta anotações para JSON."""
+        if len(self.annotation_manager.get_all()) == 0:
+            QMessageBox.information(self, "Exportar", "Não há anotações para exportar.")
+            return
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Exportar Anotações", "", "Arquivos JSON (*.json)"
+        )
+        if not out_path:
+            return
+            
+        if self.annotation_manager.save_to_file(Path(out_path)):
+            QMessageBox.information(self, "Sucesso", f"Anotações salvas em:\n{out_path}")
+        else:
+            QMessageBox.critical(self, "Erro", "Falha ao salvar anotações.")
+
+    def _on_request_import_json(self):
+        """Importa anotações de JSON."""
+        in_path, _ = QFileDialog.getOpenFileName(
+            self, "Importar Anotações", "", "Arquivos JSON (*.json)"
+        )
+        if not in_path:
+            return
+            
+        if self.annotation_manager.load_from_file(Path(in_path)):
+            self._update_display()
+            self._refresh_annotation_list()
+            QMessageBox.information(self, "Sucesso", "Anotações importadas com sucesso.")
+        else:
+            QMessageBox.critical(self, "Erro", "Falha ao importar anotações. Verifique o formato do arquivo.")
+    
+    def _on_annotation_goto_frame(self, row: int):
+        """Navega para o frame inicial da anotação selecionada."""
+        annotations = self.annotation_manager.get_all()
+        if 0 <= row < len(annotations):
+            frame = annotations[row].frame_start
+            self.video_engine.seek_to_frame(frame)
+    
+    def _on_annotation_finished(self, x: int, y: int, w: int, h: int):
+        """Chamado quando o usuário termina de desenhar (Rect: x,y,w,h | Line: x1,y1,x2,y2)."""
+        if not self.video_engine.is_open():
+            return
+        
+        # Desativa modo de desenho
+        self.viewport.set_annotation_mode(False)
+        
+        # Verifica se há um estado pendente de redesenho
+        if hasattr(self, '_pending_redraw_state') and self._pending_redraw_state is not None:
+            state = self._pending_redraw_state
+            is_edit = getattr(self, '_pending_redraw_is_edit', False)
+            annotation_id = state.get('annotation_id')
+            
+            # Limpa flags
+            self._pending_redraw_state = None
+            self._pending_redraw_is_edit = False
+            
+            # Atualiza geometria no estado (mapeia args para v1..v4)
+            # Para AnnotationDialog: v1,v2,v3,v4 são genéricos
+            state['v1'] = x
+            state['v2'] = y
+            state['v3'] = w
+            state['v4'] = h
+            
+            if is_edit and annotation_id:
+                # Reabre diálogo de edição
+                annotation = self.annotation_manager.get_by_id(annotation_id)
+                if annotation:
+                    dialog = AnnotationDialog(
+                        parent=self,
+                        annotation=annotation,
+                        current_frame=self.state.current_frame_index,
+                        total_frames=self.state.total_frames,
+                        video_height=self.state.height,
+                        video_width=self.state.width
+                    )
+                    dialog.restore_state(state)
+                    
+                    if dialog.exec() == QDialog.Accepted:
+                        updated = dialog.get_annotation()
+                        self.annotation_manager.update(updated)
+                        self._update_display()
+                        self._refresh_annotation_list()
+                        self.status_bar.showMessage("Anotação atualizada", 2000)
+                    elif dialog.wants_redraw():
+                        # Quer redesenhar novamente (recursivo)
+                        self._pending_redraw_state = dialog.get_current_state()
+                        self._pending_redraw_is_edit = True
+                        annot_type = self._pending_redraw_state.get('type', 'rect')
+                        self.viewport.set_annotation_mode(True, annot_type)
+                        msg = "🎯 Clique e arraste para definir o retângulo"
+                        if annot_type == 'line':
+                            msg = "🎯 Clique e arraste para definir a linha"
+                        elif annot_type == 'text':
+                            msg = "🎯 Clique para definir a posição do texto"
+                        self.status_bar.showMessage(msg, 0)
+            else:
+                # Reabre diálogo de nova anotação
+                dialog = AnnotationDialog(
+                    parent=self,
+                    annotation=None,
+                    current_frame=self.state.current_frame_index,
+                    total_frames=self.state.total_frames,
+                    video_height=self.state.height,
+                    video_width=self.state.width
+                )
+                dialog.restore_state(state)
+                # Força atualização da UI com valores da geometria recém desenhada
+                # (restore_state já faz isso se v1..v4 estiverem no state)
+                
+                if dialog.exec() == QDialog.Accepted:
+                    annotation = dialog.get_annotation()
+                    self.annotation_manager.add(annotation)
+                    self._update_display()
+                    self._refresh_annotation_list()
+                    self.status_bar.showMessage(
+                        f"Anotação criada: '{annotation.label}' [frames {annotation.frame_start}-{annotation.frame_end}]",
+                        3000
+                    )
+                elif dialog.wants_redraw():
+                    # Quer redesenhar novamente
+                    self._pending_redraw_state = dialog.get_current_state()
+                    self._pending_redraw_is_edit = False
+                    annot_type = self._pending_redraw_state.get('type', 'rect')
+                    self.viewport.set_annotation_mode(True, annot_type)
+                    msg = "🎯 Clique e arraste para definir o retângulo"
+                    if annot_type == 'line':
+                        msg = "🎯 Clique e arraste para definir a linha"
+                    elif annot_type == 'text':
+                        msg = "🎯 Clique para definir a posição do texto"
+                    self.status_bar.showMessage(msg, 0)
+            return
+        
+        # Fluxo original: abre novo diálogo para anotação criada via desenho direto
+        dialog = AnnotationDialog(
+            parent=self,
+            annotation=None,
+            current_frame=self.state.current_frame_index,
+            total_frames=self.state.total_frames,
+            video_height=self.state.height,
+            video_width=self.state.width,
+            rect=(x, y, w, h)
+        )
+        
+        if dialog.exec() == QDialog.Accepted:
+            annotation = dialog.get_annotation()
+            self.annotation_manager.add(annotation)
+            self._update_display()
+            self._refresh_annotation_list()
+            self.status_bar.showMessage(
+                f"Anotação criada: '{annotation.label}' [frames {annotation.frame_start}-{annotation.frame_end}]",
+                3000
+            )
+    
+    def _on_annotation_double_clicked(self, x: int, y: int):
+        """Duplo clique no viewport - abre gerenciador se houver anotação no ponto."""
+        if not self.video_engine.is_open():
+            return
+        
+        # Verifica se há anotação no ponto
+        annotation = self.annotation_manager.get_at_point(
+            self.state.current_frame_index, x, y
+        )
+        
+        if annotation:
+            # Edita diretamente
+            self._on_request_edit_annotation(annotation.id)
+        else:
+            # Abre o gerenciador
+            self._toggle_annotation_mode()
     
     def closeEvent(self, event):
         """Processa fechamento da janela."""
         if hasattr(self, 'mb_legend_dialog'):
             self.mb_legend_dialog.close()
+        if hasattr(self, 'annotation_manager_dialog'):
+            self.annotation_manager_dialog.close()
         self.video_engine.close()
         super().closeEvent(event)
 
